@@ -175,6 +175,7 @@
   const PRESETS = [60, 90, 120, 180];
   const MIN_MINUTES = 60, MAX_MINUTES = 480;
   const STALE_MS = 6 * 3600 * 1000; // au-delà, on redemande les séances au Mac
+  const RESEND_MS = 3600 * 1000; // une séance envoyée mais pas accusée repart au bout d'une heure
   const dark = () => false; // thème clair uniquement
 
   const store = {
@@ -214,7 +215,7 @@
   const defaultTime = () => { const d = new Date(); let t = d.getHours() * 60 + d.getMinutes() - 60; t = Math.max(0, t - t % 15); return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`; };
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const studentOf = id => state.students.find(x => x.id === id);
-  const nameOf = s => s.f ? `${s.n} ${s.f}` : s.n; // « Victor C » : le Mac n'envoie que l'initiale du nom
+  const nameOf = s => s.f ? `${s.n} ${s.f}` : s.n; // « Prénom N » : le Mac n'envoie que l'initiale du nom
   const colorOf = s => PALETTE[(((s ? s.c : 0) % 8) + 8) % 8][dark() ? 1 : 0];
   const initialsOf = s => s ? ((s.n[0] || '?') + (s.f ? s.f[0] : '')).toUpperCase() : '?';
   if (!state.month) state.month = monthKey(new Date());
@@ -397,15 +398,26 @@
     try {
       const stale = !state.students.length || !Object.keys(state.months).length || Date.now() - state.monthsAt > STALE_MS;
       if (stale || showToast) await post({ type: 'hello' });
+      const postLesson = item => post({ type: 'lesson', id: item.id, studentId: item.studentId, date: item.date, time: item.time || '', minutes: item.minutes, topics: item.topics });
+      // Le relais oublie les messages au bout de 12 h : si le Mac était éteint, le cours serait perdu.
+      // Ce qui n'est pas accusé repart donc régulièrement (à chaque « Actualiser », sinon toutes les heures) ;
+      // le Mac ignore les doublons.
+      let resent = false;
+      for (const item of state.sent) {
+        if (!showToast && Date.now() - (item.at || 0) < RESEND_MS) continue;
+        await postLesson(item);
+        item.at = Date.now(); resent = true;
+        persist();
+      }
       for (const item of [...state.queue]) {
-        await post({ type: 'lesson', id: item.id, studentId: item.studentId, date: item.date, time: item.time || '', minutes: item.minutes, topics: item.topics });
+        await postLesson(item);
         state.queue = state.queue.filter(q => q.id !== item.id);
-        state.sent.unshift(item);
+        state.sent.unshift({ ...item, at: Date.now() });
         state.sent = state.sent.slice(0, 30);
         persist();
       }
       await poll();
-      if (stale || showToast) { await new Promise(r => setTimeout(r, 1500)); await poll(); } // laisse au Mac le temps de répondre
+      if (stale || showToast || resent) { await new Promise(r => setTimeout(r, 1500)); await poll(); } // laisse au Mac le temps de répondre
       state.online = true;
       if (showToast) toast('Synchronisé');
     } catch (e) {
