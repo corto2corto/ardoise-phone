@@ -89,10 +89,10 @@
 
 <section id="setup" class="card hidden">
   <p class="label">Clé de liaison</p>
-  <p class="muted" style="margin:0 0 10px">Ouvrez « Téléphone » dans Ardoise sur le Mac et recopiez la clé, ou scannez le QR code.</p>
-  <input type="text" id="keyInput" placeholder="ardoise-xxxxxxxxxx" autocapitalize="none" autocorrect="off" spellcheck="false">
+  <p class="muted" id="setupNote" style="margin:0 0 10px">Scannez le QR code de la rubrique « Téléphone » d’Ardoise sur le Mac, ou collez la clé (bouton Copier). La liaison est chiffrée : seuls ce téléphone et le Mac peuvent lire les messages.</p>
+  <input type="text" id="keyInput" placeholder="Clé de liaison (43 caractères)" autocapitalize="none" autocorrect="off" spellcheck="false">
   <div style="height:8px"></div>
-  <input type="url" id="serverInput" placeholder="https://ntfy.sh" autocapitalize="none" autocorrect="off">
+  <input type="url" id="serverInput" placeholder="https://ntfy.adminforge.de" autocapitalize="none" autocorrect="off">
   <div style="height:10px"></div>
   <button class="primary" id="saveKey">Connecter</button>
 </section>
@@ -122,7 +122,7 @@
         <div class="stepper"><button id="minus">−</button><span id="durationText">1 h</span><button id="plus">+</button></div>
       </div>
       <p class="label" style="margin-top:12px">Sujets abordés</p>
-      <input type="text" id="topics" placeholder="Dérivées, exercices 12 à 15…" autocapitalize="sentences">
+      <input type="text" id="topics" placeholder="Dérivées, exercices 12 à 15…" autocapitalize="sentences" maxlength="600">
     </div>
     <button class="primary" id="save" disabled>Enregistrer le cours</button>
 
@@ -166,7 +166,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-(() => {
+(async () => {
   const $ = id => document.getElementById(id);
   const PALETTE = [
     ['#2A78D6','#3987E5'], ['#008300','#1F9A1F'], ['#E87BA4','#D55181'], ['#EDA100','#C98500'],
@@ -182,21 +182,67 @@
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
   };
+  // ntfy.sh refuse depuis le 16 déc. 2026 les envois faits depuis une page web d'un autre site :
+  // relais par défaut = instance ntfy publique d'adminForge (les messages sont chiffrés, il n'en voit rien).
+  const DEFAULT_SERVER = 'https://ntfy.adminforge.de';
+  const legacyKey = store.get('key', ''); // ancienne clé en clair (avant le chiffrement) : à remplacer
   const state = {
-    key: store.get('key', ''), server: store.get('server', 'https://ntfy.sh'),
+    secret: store.get('secret', ''), keys: null, server: store.get('server', DEFAULT_SERVER), studentsStamp: store.get('studentsStamp', 0),
     students: store.get('students', []), queue: store.get('queue', []), sent: store.get('sent', []),
     months: store.get('months', {}), monthsAt: store.get('monthsAt', 0), since: store.get('since', 0),
     studentId: null, minutes: 60, custom: false, syncing: false, online: navigator.onLine,
     tab: 'new', month: null, parts: {},
   };
-  const persist = () => { store.set('key', state.key); store.set('server', state.server); store.set('students', state.students);
+  if (/^https?:\/\/ntfy\.sh\/?$/.test(state.server)) state.server = DEFAULT_SERVER;
+  const persist = () => { store.set('secret', state.secret); store.set('server', state.server); store.set('students', state.students);
+    store.set('studentsStamp', state.studentsStamp);
     store.set('queue', state.queue); store.set('sent', state.sent); store.set('months', state.months);
     store.set('monthsAt', state.monthsAt); store.set('since', state.since); };
 
-  // Clé passée dans l'URL (QR code) : ?k=…&s=…
-  const params = new URLSearchParams(location.search);
-  if (params.get('k')) { state.key = params.get('k').trim(); if (params.get('s')) state.server = params.get('s'); persist();
-    history.replaceState(null, '', location.pathname); }
+  // Clé passée par le QR code, après « # » (#k=…&s=…) : le navigateur ne l'envoie jamais au site qui héberge la page.
+  // Une ancienne adresse (?k=…, clé en clair) est simplement effacée de la barre d'adresse.
+  const fromLink = new URLSearchParams(location.hash.slice(1));
+  const linkSecret = (fromLink.get('k') || '').trim(), linkServer = (fromLink.get('s') || '').trim();
+  if (location.hash || location.search) history.replaceState(null, '', location.pathname);
+
+  // ——— Chiffrement de bout en bout (même schéma que LinkCrypto.swift sur le Mac) ———
+  // Secret de 32 octets → HKDF-SHA256 → nom du sujet sur le relais + clé AES-256-GCM.
+  // Message publié : « a1. » + base64url(nonce 12 octets ‖ chiffré ‖ étiquette), le sujet étant authentifié.
+  const te = new TextEncoder(), td = new TextDecoder();
+  const b64uEnc = bytes => { let s = ''; bytes.forEach(b => { s += String.fromCharCode(b); }); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+  const b64uDec = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4)), c => c.charCodeAt(0));
+  async function linkKeys(secret) {
+    const raw = b64uDec(secret);
+    if (raw.length !== 32) throw new Error('clé invalide');
+    const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveBits', 'deriveKey']);
+    const salt = te.encode('ardoise-liaison-v1');
+    const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: te.encode('sujet') }, ikm, 128));
+    const topic = 'ardoise-' + [...bits].map(b => b.toString(16).padStart(2, '0')).join('');
+    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: te.encode('chiffrement') }, ikm,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    return { topic, key };
+  }
+  async function seal(obj, topic) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(topic) }, state.keys.key, te.encode(JSON.stringify(obj))));
+    const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
+    return 'a1.' + b64uEnc(out);
+  }
+  async function unseal(text, topic) { // null si illisible, altéré ou destiné à un autre sujet
+    if (typeof text !== 'string' || !text.startsWith('a1.')) return null;
+    try {
+      const data = b64uDec(text.slice(3));
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12), additionalData: te.encode(topic) }, state.keys.key, data.slice(12));
+      return JSON.parse(td.decode(plain));
+    } catch { return null; }
+  }
+  async function useSecret(secret, server) {
+    const keys = await linkKeys(secret);
+    state.secret = secret; state.keys = keys; state.server = server || state.server || DEFAULT_SERVER;
+    state.since = 0; state.months = {}; state.monthsAt = 0; state.studentsStamp = 0;
+    try { localStorage.removeItem('key'); } catch {}
+    persist();
+  }
 
   const base = () => state.server.replace(/\/+$/, '');
   const pad = n => String(n).padStart(2, '0');
@@ -231,11 +277,14 @@
 
   function render() {
     $('today').textContent = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
-    const setup = !state.key;
+    const setup = !state.keys;
     $('setup').classList.toggle('hidden', !setup);
     $('main').classList.toggle('hidden', setup);
-    $('keyInput').value = state.key; $('serverInput').value = state.server;
-    if (setup) { $('status').className = 'status'; $('statusText').textContent = 'Non appairé'; return; }
+    $('keyInput').value = state.secret; $('serverInput').value = state.server;
+    if (setup) {
+      if (legacyKey && !state.secret) $('setupNote').textContent = 'La liaison est désormais chiffrée : scannez le nouveau QR code de la rubrique « Téléphone » d’Ardoise (ou collez la nouvelle clé). Les cours en attente sont conservés et partiront ensuite.';
+      $('status').className = 'status'; $('statusText').textContent = 'Non appairé'; return;
+    }
 
     const pending = state.queue.length;
     const st = $('status');
@@ -247,7 +296,7 @@
     $('tabHistory').classList.toggle('sel', state.tab !== 'new');
     $('paneNew').classList.toggle('hidden', state.tab !== 'new');
     $('paneHistory').classList.toggle('hidden', state.tab === 'new');
-    $('foot').textContent = `Clé ${state.key}`;
+    $('foot').textContent = `Liaison chiffrée · ${base().replace(/^https?:\/\//, '')}`;
     if (state.tab === 'new') renderNew(); else renderHistory();
   }
 
@@ -348,28 +397,37 @@
     return lines.join('\n');
   }
 
+  // Erreur du relais, avec sa cause pour le message affiché.
+  const relayError = status => Object.assign(new Error('relais ' + status), { status });
   async function post(payload) {
-    const r = await fetch(`${base()}/${encodeURIComponent(state.key)}`, { method: 'POST', body: JSON.stringify(payload) });
-    if (!r.ok) throw new Error('relais ' + r.status);
+    const topic = state.keys.topic;
+    let r;
+    try { r = await fetch(`${base()}/${topic}`, { method: 'POST', body: await seal(payload, topic) }); }
+    catch { throw relayError(0); }
+    if (!r.ok) throw relayError(r.status);
   }
 
   // Lit ce que le Mac a publié : accusés de réception, liste des élèves, séances par mois.
   async function poll() {
     const since = state.since ? state.since : '12h';
-    const r = await fetch(`${base()}/${encodeURIComponent(state.key)}-mac/json?poll=1&since=${since}`);
-    if (!r.ok) throw new Error('relais ' + r.status);
+    const topic = state.keys.topic + '-mac';
+    let r;
+    try { r = await fetch(`${base()}/${topic}/json?poll=1&since=${since}`); } catch { throw relayError(0); }
+    if (!r.ok) throw relayError(r.status);
     const text = await r.text();
-    let students = null, acked = new Set(), studentsTime = 0;
-    text.split('\n').filter(Boolean).forEach(line => {
-      let env; try { env = JSON.parse(line); } catch { return; }
-      if (env.event !== 'message') return;
+    const acked = new Set();
+    for (const line of text.split('\n').filter(Boolean)) {
+      let env; try { env = JSON.parse(line); } catch { continue; }
+      if (env.event !== 'message') continue;
       state.since = Math.max(state.since, env.time || 0);
-      let msg; try { msg = JSON.parse(env.message); } catch { return; }
-      if (msg.type === 'students' && (env.time || 0) >= studentsTime) { students = msg.students; studentsTime = env.time || 0; }
+      const msg = await unseal(env.message, topic); // tout ce qui n'est pas chiffré avec la clé est ignoré
+      if (!msg) continue;
+      if (msg.type === 'students' && Array.isArray(msg.students) && (msg.stamp || 0) >= state.studentsStamp) {
+        state.students = msg.students; state.studentsStamp = msg.stamp || 0;
+      }
       if (msg.type === 'ack') (msg.ids || []).forEach(id => acked.add(id));
       if (msg.type === 'lessons') receiveLessons(msg);
-    });
-    if (students) state.students = students;
+    }
     if (acked.size) {
       state.queue = state.queue.filter(q => !acked.has(q.id));
       state.sent = state.sent.filter(s => !acked.has(s.id));
@@ -393,7 +451,7 @@
   }
 
   async function sync(showToast) {
-    if (state.syncing || !state.key) return;
+    if (state.syncing || !state.keys) return;
     state.syncing = true;
     try {
       const stale = !state.students.length || !Object.keys(state.months).length || Date.now() - state.monthsAt > STALE_MS;
@@ -422,15 +480,18 @@
       if (showToast) toast('Synchronisé');
     } catch (e) {
       state.online = false;
-      if (showToast) toast('Mac ou relais injoignable');
+      if (showToast) toast(e && e.status === 0 ? 'Relais injoignable (réseau)' : e && e.status ? `Relais : refusé (erreur ${e.status})` : 'Échec de la synchronisation');
     } finally { state.syncing = false; render(); }
   }
 
-  $('saveKey').onclick = () => {
+  $('saveKey').onclick = async () => {
     const k = $('keyInput').value.trim(); if (!k) return;
-    state.key = k; state.server = $('serverInput').value.trim() || 'https://ntfy.sh'; state.since = 0; state.months = {}; state.monthsAt = 0; persist(); render(); sync(true);
+    let server = $('serverInput').value.trim() || DEFAULT_SERVER;
+    if (!/^https?:\/\//.test(server)) server = 'https://' + server;
+    try { await useSecret(k, server); } catch { toast('Clé invalide : 43 caractères, voir Ardoise sur le Mac'); return; }
+    render(); sync(true);
   };
-  $('settings').onclick = () => { if (confirm('Modifier la clé de liaison ? Les cours en attente sont conservés.')) { state.key = ''; persist(); render(); } };
+  $('settings').onclick = () => { if (confirm('Modifier la clé de liaison ? Les cours en attente sont conservés.')) { state.secret = ''; state.keys = null; persist(); render(); } };
   $('refreshStudents').onclick = () => sync(true);
   $('syncNow').onclick = () => sync(true);
   $('refreshMonths').onclick = () => sync(true);
@@ -457,6 +518,11 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { $('date').value = localDay(new Date()); $('time').value = defaultTime(); sync(false); } });
   setInterval(() => { if (!document.hidden && (state.queue.length || state.sent.length)) sync(false); }, 30000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (linkSecret) {
+    try { await useSecret(linkSecret, linkServer); } catch { toast('QR code d’une ancienne version d’Ardoise : mettez-la à jour'); }
+  } else if (state.secret) {
+    try { state.keys = await linkKeys(state.secret); } catch { state.secret = ''; persist(); }
+  }
   render();
   sync(false);
 })();
