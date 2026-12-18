@@ -88,13 +88,11 @@
 </header>
 
 <section id="setup" class="card hidden">
-  <p class="label">Clé de liaison</p>
-  <p class="muted" id="setupNote" style="margin:0 0 10px">Scannez le QR code de la rubrique « Téléphone » d’Ardoise sur le Mac, ou collez la clé (bouton Copier). La liaison est chiffrée : seuls ce téléphone et le Mac peuvent lire les messages.</p>
-  <input type="text" id="keyInput" placeholder="Clé de liaison (43 caractères)" autocapitalize="none" autocorrect="off" spellcheck="false">
-  <div style="height:8px"></div>
-  <input type="url" id="serverInput" placeholder="https://ntfy.adminforge.de" autocapitalize="none" autocorrect="off">
+  <p class="label">Associer au Mac</p>
+  <p class="muted" id="setupNote" style="margin:0 0 10px">Sur le Mac, dans Ardoise : rubrique « Téléphone » → « Associer un iPhone ». Saisissez ici le nom du Mac qui s’y affiche, puis touchez Associer. L’iPhone et le Mac doivent être sur le même Wi-Fi.</p>
+  <input type="text" id="macInput" placeholder="Nom du Mac (ex. MacBook-Pro)" autocapitalize="none" autocorrect="off" spellcheck="false">
   <div style="height:10px"></div>
-  <button class="primary" id="saveKey">Connecter</button>
+  <button class="primary" id="pair">Associer</button>
 </section>
 
 <section id="main" class="hidden">
@@ -107,7 +105,7 @@
     <div class="card">
       <p class="label">Élève</p>
       <div class="grid" id="students"></div>
-      <p class="empty hidden" id="noStudents">Aucun élève reçu. Ouvrez Ardoise sur le Mac, puis <button class="link" id="refreshStudents">actualiser</button>.</p>
+      <p class="empty hidden" id="noStudents">Aucun élève reçu. À la maison, avec Ardoise ouverte sur le Mac : <button class="link" id="refreshStudents">synchroniser</button>.</p>
     </div>
     <div class="card">
       <p class="label">Date et heure de début</p>
@@ -128,10 +126,11 @@
 
     <div class="card hidden" style="margin-top:14px" id="pendingCard">
       <div class="row" style="justify-content:space-between">
-        <p class="label" style="margin:0">En attente d'envoi</p>
+        <p class="label" style="margin:0">À synchroniser avec le Mac</p>
         <button class="link" id="syncNow">Synchroniser</button>
       </div>
       <div id="pendingList"></div>
+      <p class="muted" style="margin:8px 0 0">Ces cours restent sur l’iPhone. À la maison, avec Ardoise ouverte sur le Mac et le même Wi-Fi, touchez Synchroniser.</p>
     </div>
   </div>
 
@@ -150,7 +149,7 @@
         <p class="label" style="margin:0">Séances</p>
         <div class="row">
           <button class="link" id="copyMonth">Copier le récap</button>
-          <button class="link" id="refreshMonths">Actualiser</button>
+          <button class="link" id="refreshMonths">Synchroniser</button>
         </div>
       </div>
       <div id="list"></div>
@@ -160,7 +159,7 @@
 
   <footer>
     <span class="muted" id="foot"></span>
-    <button class="link" id="settings">Réglages</button>
+    <span><button class="link" id="syncFoot">Synchroniser</button> · <button class="link" id="settings">Réglages</button></span>
   </footer>
 </section>
 <div class="toast" id="toast"></div>
@@ -174,77 +173,97 @@
   ];
   const PRESETS = [60, 90, 120, 180];
   const MIN_MINUTES = 60, MAX_MINUTES = 480;
-  const STALE_MS = 6 * 3600 * 1000; // au-delà, on redemande les séances au Mac
-  const RESEND_MS = 3600 * 1000; // une séance envoyée mais pas accusée repart au bout d'une heure
+  const MAC_PORT = 8750;
+  // Sens des échanges, authentifiés avec eux (mêmes valeurs que PhoneLink.swift).
+  const TO_MAC = 'ardoise:telephone->mac', TO_PHONE = 'ardoise:mac->telephone';
   const dark = () => false; // thème clair uniquement
 
   const store = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
   };
-  // ntfy.sh refuse depuis le 16 déc. 2026 les envois faits depuis une page web d'un autre site :
-  // relais par défaut = instance ntfy publique d'adminForge (les messages sont chiffrés, il n'en voit rien).
-  const DEFAULT_SERVER = 'https://ntfy.adminforge.de';
-  const legacyKey = store.get('key', ''); // ancienne clé en clair (avant le chiffrement) : à remplacer
+  // Synchronisation directe avec Ardoise sur le Mac, par le Wi-Fi de la maison : ni serveur, ni relais.
+  // Les cours restent sur l'iPhone jusqu'à ce que le Mac les ait accusés.
+  const hadOldLink = !!(store.get('key', '') || store.get('server', '')); // ancienne liaison par relais ntfy
   const state = {
-    secret: store.get('secret', ''), keys: null, server: store.get('server', DEFAULT_SERVER), studentsStamp: store.get('studentsStamp', 0),
-    students: store.get('students', []), queue: store.get('queue', []), sent: store.get('sent', []),
-    months: store.get('months', {}), monthsAt: store.get('monthsAt', 0), since: store.get('since', 0),
-    studentId: null, minutes: 60, custom: false, syncing: false, online: navigator.onLine,
-    tab: 'new', month: null, parts: {},
+    secret: store.get('secret', ''), mac: store.get('mac', ''), keys: null,
+    students: store.get('students', []), studentsStamp: store.get('studentsStamp', 0),
+    queue: store.get('queue', []), months: store.get('months', {}), lastSync: store.get('lastSync', 0),
+    studentId: null, minutes: 60, custom: false, tab: 'new', month: null,
   };
-  if (/^https?:\/\/ntfy\.sh\/?$/.test(state.server)) state.server = DEFAULT_SERVER;
-  const persist = () => { store.set('secret', state.secret); store.set('server', state.server); store.set('students', state.students);
-    store.set('studentsStamp', state.studentsStamp);
-    store.set('queue', state.queue); store.set('sent', state.sent); store.set('months', state.months);
-    store.set('monthsAt', state.monthsAt); store.set('since', state.since); };
+  // Les cours « envoyés au relais » de l'ancienne version repartent par la synchronisation directe.
+  store.get('sent', []).forEach(it => { if (!state.queue.some(q => q.id === it.id)) state.queue.push(it); });
+  const persist = () => {
+    store.set('secret', state.secret); store.set('mac', state.mac); store.set('students', state.students);
+    store.set('studentsStamp', state.studentsStamp); store.set('queue', state.queue); store.set('months', state.months);
+    store.set('lastSync', state.lastSync);
+    ['key', 'server', 'since', 'sent', 'monthsAt'].forEach(k => { try { localStorage.removeItem(k); } catch {} });
+  };
 
-  // Clé passée par le QR code, après « # » (#k=…&s=…) : le navigateur ne l'envoie jamais au site qui héberge la page.
-  // Une ancienne adresse (?k=…, clé en clair) est simplement effacée de la barre d'adresse.
-  const fromLink = new URLSearchParams(location.hash.slice(1));
-  const linkSecret = (fromLink.get('k') || '').trim(), linkServer = (fromLink.get('s') || '').trim();
+  // Retour du Mac après « # » (#k=…&m=…&r=…) : le navigateur n'envoie jamais cette partie au site qui héberge la page.
+  const fromMac = new URLSearchParams(location.hash.slice(1));
+  const linkSecret = (fromMac.get('k') || '').trim(), linkMac = (fromMac.get('m') || '').trim(), linkReply = fromMac.get('r') || '';
   if (location.hash || location.search) history.replaceState(null, '', location.pathname);
 
-  // ——— Chiffrement de bout en bout (même schéma que LinkCrypto.swift sur le Mac) ———
-  // Secret de 32 octets → HKDF-SHA256 → nom du sujet sur le relais + clé AES-256-GCM.
-  // Message publié : « a1. » + base64url(nonce 12 octets ‖ chiffré ‖ étiquette), le sujet étant authentifié.
+  // ——— Chiffrement (même schéma que LinkCrypto.swift sur le Mac) ———
+  // Clé de 32 octets → HKDF-SHA256 → clé AES-256-GCM ; le sens de l'échange est authentifié.
+  // Format : « a1. » + base64url(nonce 12 octets ‖ chiffré ‖ étiquette).
   const te = new TextEncoder(), td = new TextDecoder();
   const b64uEnc = bytes => { let s = ''; bytes.forEach(b => { s += String.fromCharCode(b); }); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
   const b64uDec = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4)), c => c.charCodeAt(0));
   async function linkKeys(secret) {
     const raw = b64uDec(secret);
     if (raw.length !== 32) throw new Error('clé invalide');
-    const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveBits', 'deriveKey']);
-    const salt = te.encode('ardoise-liaison-v1');
-    const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: te.encode('sujet') }, ikm, 128));
-    const topic = 'ardoise-' + [...bits].map(b => b.toString(16).padStart(2, '0')).join('');
-    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: te.encode('chiffrement') }, ikm,
+    const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: te.encode('ardoise-liaison-v1'), info: te.encode('chiffrement') }, ikm,
       { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    return { topic, key };
+    return { key };
   }
-  async function seal(obj, topic) {
+  async function seal(obj, context) {
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(topic) }, state.keys.key, te.encode(JSON.stringify(obj))));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(context) }, state.keys.key, te.encode(JSON.stringify(obj))));
     const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
     return 'a1.' + b64uEnc(out);
   }
-  async function unseal(text, topic) { // null si illisible, altéré ou destiné à un autre sujet
+  async function unseal(text, context) { // null si illisible, altéré ou d'un autre sens d'échange
     if (typeof text !== 'string' || !text.startsWith('a1.')) return null;
     try {
       const data = b64uDec(text.slice(3));
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12), additionalData: te.encode(topic) }, state.keys.key, data.slice(12));
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12), additionalData: te.encode(context) }, state.keys.key, data.slice(12));
       return JSON.parse(td.decode(plain));
     } catch { return null; }
   }
-  async function useSecret(secret, server) {
-    const keys = await linkKeys(secret);
-    state.secret = secret; state.keys = keys; state.server = server || state.server || DEFAULT_SERVER;
-    state.since = 0; state.months = {}; state.monthsAt = 0; state.studentsStamp = 0;
-    try { localStorage.removeItem('key'); } catch {}
+
+  // « MacBook-Pro », « MacBook-Pro.local », une adresse IP ou une adresse complète → http://…:8750
+  function macAddress(input) {
+    let v = input.trim().replace(/\/+$/, '');
+    if (/^https?:\/\//.test(v)) return v;
+    v = v.replace(/:\d+$/, '').replace(/\.local$/i, '').replace(/\s+/g, '-');
+    return /^\d+\.\d+\.\d+\.\d+$/.test(v) ? `http://${v}:${MAC_PORT}` : `http://${v}.local:${MAC_PORT}`;
+  }
+  const macLabel = () => state.mac.replace(/^https?:\/\//, '').replace(/\.local(:\d+)?$/, '').replace(/:\d+$/, '');
+
+  // Réponse du Mac : accusés (cours bien reçus), liste des élèves, séances des derniers mois.
+  function applyReply(reply) {
+    if (!reply || reply.type !== 'reply') return false;
+    if (Array.isArray(reply.students) && (reply.stamp || 0) >= state.studentsStamp) { state.students = reply.students; state.studentsStamp = reply.stamp || 0; }
+    const acked = new Set(reply.acks || []);
+    state.queue = state.queue.filter(q => !acked.has(q.id));
+    Object.entries(reply.months || {}).forEach(([month, items]) => { state.months[month] = { stamp: reply.stamp, items }; });
+    state.lastSync = Date.now();
     persist();
+    return true;
   }
 
-  const base = () => state.server.replace(/\/+$/, '');
+  // Synchroniser : la page passe une seconde par Ardoise sur le Mac, qui la renvoie ici avec sa réponse.
+  async function syncNow() {
+    if (!state.keys || !state.mac) { render(); return; }
+    const items = state.queue.map(q => ({ id: q.id, studentId: q.studentId, date: q.date, time: q.time || '', minutes: q.minutes, topics: q.topics }));
+    const d = await seal({ type: 'sync', items }, TO_MAC);
+    toast('Connexion au Mac…');
+    location.href = `${state.mac}/sync?d=${d}`;
+  }
+
   const pad = n => String(n).padStart(2, '0');
   const fmtDuration = m => { const h = Math.floor(m / 60), r = m % 60; return h === 0 ? `${m} min` : r === 0 ? `${h} h` : `${h} h ${pad(r)}`; };
   const fmtHours = m => { const v = m / 60; return (Number.isInteger(v) ? String(v) : v.toFixed(1).replace('.', ',')) + ' h'; };
@@ -269,7 +288,7 @@
   // Séances du mois affiché : celles reçues du Mac, plus les saisies locales pas encore accusées.
   function monthItems(key) {
     const fromMac = ((state.months[key] || {}).items || []).map(it => ({ ...it, state: 'a' }));
-    const local = [...state.queue.map(q => ({ ...q, state: 'q' })), ...state.sent.map(q => ({ ...q, state: 's' }))]
+    const local = state.queue.map(q => ({ ...q, state: 'q' }))
       .filter(q => q.date.slice(0, 7) === key && !fromMac.some(m => m.r === q.id))
       .map(q => ({ s: q.studentId, d: q.date, t: q.time, m: q.minutes, r: q.id, state: q.state, topics: q.topics }));
     return [...fromMac, ...local].sort((a, b) => (b.d + (b.t || '')).localeCompare(a.d + (a.t || '')));
@@ -277,26 +296,26 @@
 
   function render() {
     $('today').textContent = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
-    const setup = !state.keys;
+    const setup = !state.keys || !state.mac;
     $('setup').classList.toggle('hidden', !setup);
     $('main').classList.toggle('hidden', setup);
-    $('keyInput').value = state.secret; $('serverInput').value = state.server;
     if (setup) {
-      if (legacyKey && !state.secret) $('setupNote').textContent = 'La liaison est désormais chiffrée : scannez le nouveau QR code de la rubrique « Téléphone » d’Ardoise (ou collez la nouvelle clé). Les cours en attente sont conservés et partiront ensuite.';
-      $('status').className = 'status'; $('statusText').textContent = 'Non appairé'; return;
+      if (!$('macInput').value && state.mac) $('macInput').value = macLabel();
+      if (hadOldLink) $('setupNote').textContent = 'La synchronisation passe maintenant directement par le Wi-Fi de la maison, sans serveur. Une seule fois : sur le Mac, dans Ardoise, rubrique « Téléphone » → « Associer un iPhone », puis saisissez ici le nom du Mac affiché et touchez Associer. Les cours en attente sont conservés.';
+      $('status').className = 'status'; $('statusText').textContent = 'Non associé'; return;
     }
 
     const pending = state.queue.length;
     const st = $('status');
-    if (pending) { st.className = 'status pending'; $('statusText').textContent = `${pending} à envoyer`; }
-    else if (state.online) { st.className = 'status on'; $('statusText').textContent = 'Synchronisé'; }
-    else { st.className = 'status'; $('statusText').textContent = 'Hors ligne'; }
+    if (pending) { st.className = 'status pending'; $('statusText').textContent = `${pending} à synchroniser`; }
+    else if (state.lastSync) { st.className = 'status on'; $('statusText').textContent = 'À jour'; }
+    else { st.className = 'status'; $('statusText').textContent = 'Pas encore synchronisé'; }
 
     $('tabNew').classList.toggle('sel', state.tab === 'new');
     $('tabHistory').classList.toggle('sel', state.tab !== 'new');
     $('paneNew').classList.toggle('hidden', state.tab !== 'new');
     $('paneHistory').classList.toggle('hidden', state.tab === 'new');
-    $('foot').textContent = `Liaison chiffrée · ${base().replace(/^https?:\/\//, '')}`;
+    $('foot').textContent = `Mac : ${macLabel()}` + (state.lastSync ? ` · synchro ${new Date(state.lastSync).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} ${new Date(state.lastSync).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}` : '');
     if (state.tab === 'new') renderNew(); else renderHistory();
   }
 
@@ -323,16 +342,17 @@
     $('durationText').textContent = fmtDuration(state.minutes);
     $('save').disabled = !state.studentId;
 
-    const items = [...state.queue.map(q => ({ ...q, state: 'q' })), ...state.sent.map(q => ({ ...q, state: 's' }))];
+    const items = state.queue.map(q => ({ ...q, state: 'q' }));
     $('pendingCard').classList.toggle('hidden', !items.length);
     const list = $('pendingList'); list.innerHTML = '';
     items.forEach(it => {
       const s = studentOf(it.studentId);
       const row = document.createElement('div'); row.className = 'item';
-      const label = it.state === 'q' ? 'À envoyer' : 'Envoyé, en attente du Mac';
+      const label = 'Sur l’iPhone';
       row.innerHTML = `<div class="t"><b>${esc(s ? nameOf(s) : it.studentName || 'Élève')} · ${fmtDuration(it.minutes)}</b><span>${fmtDate(it.date)}${it.time ? ' · ' + fmtClock(it.time) : ''}${it.topics ? ' · ' + esc(it.topics) : ''}</span></div><span class="state ${it.state}">${label}</span>`;
-      if (it.state === 'q') { const del = document.createElement('button'); del.className = 'del'; del.textContent = '×';
-        del.onclick = () => { state.queue = state.queue.filter(q => q.id !== it.id); persist(); render(); }; row.appendChild(del); }
+      const del = document.createElement('button'); del.className = 'del'; del.textContent = '×';
+      del.onclick = () => { if (confirm('Supprimer ce cours de l’iPhone ? Il n’a pas encore été envoyé au Mac.')) { state.queue = state.queue.filter(q => q.id !== it.id); persist(); render(); } };
+      row.appendChild(del);
       list.appendChild(row);
     });
   }
@@ -369,13 +389,13 @@
       const s = studentOf(it.s);
       const row = document.createElement('div'); row.className = 'item';
       const when = it.t ? `<span class="time">${fmtClock(it.t)}</span>` : '<span>heure non précisée</span>';
-      const badge = it.state === 'q' ? '<span class="state q">À envoyer</span>' : it.state === 's' ? '<span class="state s">Envoyé</span>' : '';
+      const badge = it.state === 'q' ? '<span class="state q">À synchroniser</span>' : '';
       row.innerHTML = `<div class="badge" style="--c:${colorOf(s)};--tint:${colorOf(s)}24">${initialsOf(s)}</div><div class="t"><b>${esc(s ? nameOf(s) : 'Élève')}</b>${when}</div>${badge}<span class="dur">${fmtDuration(it.m)}</span>`;
       list.appendChild(row);
     });
     const received = state.months[key];
     $('listNote').textContent = !Object.keys(state.months).length
-      ? 'Les séances arrivent du Mac quand Ardoise y est ouvert. Appuyez sur Actualiser.'
+      ? 'Les séances arrivent du Mac à chaque synchronisation (à la maison, Ardoise ouverte, même Wi-Fi).'
       : received ? `Reçu du Mac le ${new Date(received.stamp).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} à ${new Date(received.stamp).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}.`
       : 'Ce mois n’a pas été reçu du Mac (seuls les derniers mois sont envoyés).';
   }
@@ -397,104 +417,17 @@
     return lines.join('\n');
   }
 
-  // Erreur du relais, avec sa cause pour le message affiché.
-  const relayError = status => Object.assign(new Error('relais ' + status), { status });
-  async function post(payload) {
-    const topic = state.keys.topic;
-    let r;
-    try { r = await fetch(`${base()}/${topic}`, { method: 'POST', body: await seal(payload, topic) }); }
-    catch { throw relayError(0); }
-    if (!r.ok) throw relayError(r.status);
-  }
-
-  // Lit ce que le Mac a publié : accusés de réception, liste des élèves, séances par mois.
-  async function poll() {
-    const since = state.since ? state.since : '12h';
-    const topic = state.keys.topic + '-mac';
-    let r;
-    try { r = await fetch(`${base()}/${topic}/json?poll=1&since=${since}`); } catch { throw relayError(0); }
-    if (!r.ok) throw relayError(r.status);
-    const text = await r.text();
-    const acked = new Set();
-    for (const line of text.split('\n').filter(Boolean)) {
-      let env; try { env = JSON.parse(line); } catch { continue; }
-      if (env.event !== 'message') continue;
-      state.since = Math.max(state.since, env.time || 0);
-      const msg = await unseal(env.message, topic); // tout ce qui n'est pas chiffré avec la clé est ignoré
-      if (!msg) continue;
-      if (msg.type === 'students' && Array.isArray(msg.students) && (msg.stamp || 0) >= state.studentsStamp) {
-        state.students = msg.students; state.studentsStamp = msg.stamp || 0;
-      }
-      if (msg.type === 'ack') (msg.ids || []).forEach(id => acked.add(id));
-      if (msg.type === 'lessons') receiveLessons(msg);
-    }
-    if (acked.size) {
-      state.queue = state.queue.filter(q => !acked.has(q.id));
-      state.sent = state.sent.filter(s => !acked.has(s.id));
-    }
-    persist();
-  }
-
-  // Un mois peut arriver en plusieurs parts (même « stamp ») ; on ne remplace que quand tout est là,
-  // et jamais par une publication plus ancienne que celle déjà reçue.
-  function receiveLessons(msg) {
-    const current = state.months[msg.month];
-    if (current && current.stamp > msg.stamp) return;
-    const buf = state.parts[msg.month] && state.parts[msg.month].stamp === msg.stamp ? state.parts[msg.month] : { stamp: msg.stamp, parts: {} };
-    buf.parts[msg.part] = msg.items || [];
-    state.parts[msg.month] = buf;
-    if (Object.keys(buf.parts).length < (msg.parts || 1)) return;
-    const items = []; for (let i = 1; i <= (msg.parts || 1); i++) items.push(...(buf.parts[i] || []));
-    state.months[msg.month] = { stamp: msg.stamp, items };
-    state.monthsAt = Date.now();
-    delete state.parts[msg.month];
-  }
-
-  async function sync(showToast) {
-    if (state.syncing || !state.keys) return;
-    state.syncing = true;
-    try {
-      const stale = !state.students.length || !Object.keys(state.months).length || Date.now() - state.monthsAt > STALE_MS;
-      if (stale || showToast) await post({ type: 'hello' });
-      const postLesson = item => post({ type: 'lesson', id: item.id, studentId: item.studentId, date: item.date, time: item.time || '', minutes: item.minutes, topics: item.topics });
-      // Le relais oublie les messages au bout de 12 h : si le Mac était éteint, le cours serait perdu.
-      // Ce qui n'est pas accusé repart donc régulièrement (à chaque « Actualiser », sinon toutes les heures) ;
-      // le Mac ignore les doublons.
-      let resent = false;
-      for (const item of state.sent) {
-        if (!showToast && Date.now() - (item.at || 0) < RESEND_MS) continue;
-        await postLesson(item);
-        item.at = Date.now(); resent = true;
-        persist();
-      }
-      for (const item of [...state.queue]) {
-        await postLesson(item);
-        state.queue = state.queue.filter(q => q.id !== item.id);
-        state.sent.unshift({ ...item, at: Date.now() });
-        state.sent = state.sent.slice(0, 30);
-        persist();
-      }
-      await poll();
-      if (stale || showToast || resent) { await new Promise(r => setTimeout(r, 1500)); await poll(); } // laisse au Mac le temps de répondre
-      state.online = true;
-      if (showToast) toast('Synchronisé');
-    } catch (e) {
-      state.online = false;
-      if (showToast) toast(e && e.status === 0 ? 'Relais injoignable (réseau)' : e && e.status ? `Relais : refusé (erreur ${e.status})` : 'Échec de la synchronisation');
-    } finally { state.syncing = false; render(); }
-  }
-
-  $('saveKey').onclick = async () => {
-    const k = $('keyInput').value.trim(); if (!k) return;
-    let server = $('serverInput').value.trim() || DEFAULT_SERVER;
-    if (!/^https?:\/\//.test(server)) server = 'https://' + server;
-    try { await useSecret(k, server); } catch { toast('Clé invalide : 43 caractères, voir Ardoise sur le Mac'); return; }
-    render(); sync(true);
+  $('pair').onclick = () => {
+    const name = $('macInput').value.trim(); if (!name) { toast('Saisissez le nom du Mac'); return; }
+    state.mac = macAddress(name); persist();
+    toast('Connexion au Mac…');
+    location.href = `${state.mac}/pair`;
   };
-  $('settings').onclick = () => { if (confirm('Modifier la clé de liaison ? Les cours en attente sont conservés.')) { state.secret = ''; state.keys = null; persist(); render(); } };
-  $('refreshStudents').onclick = () => sync(true);
-  $('syncNow').onclick = () => sync(true);
-  $('refreshMonths').onclick = () => sync(true);
+  $('settings').onclick = () => { if (confirm('Associer à nouveau (autre Mac ou nouvelle clé) ? Les cours en attente sont conservés.')) { state.secret = ''; state.keys = null; persist(); render(); } };
+  $('refreshStudents').onclick = syncNow;
+  $('syncNow').onclick = syncNow;
+  $('refreshMonths').onclick = syncNow;
+  $('syncFoot').onclick = syncNow;
   $('tabNew').onclick = () => { state.tab = 'new'; render(); };
   $('tabHistory').onclick = () => { state.tab = 'history'; render(); };
   $('prevMonth').onclick = () => { state.month = shiftMonth(state.month, -1); render(); };
@@ -510,21 +443,33 @@
     state.queue.push({ id: uuid(), studentId: s.id, studentName: s.n, date: when, time: $('time').value || '', minutes: state.minutes, topics: $('topics').value.trim() });
     persist();
     $('topics').value = ''; state.studentId = null; state.minutes = 60; state.custom = false; $('date').value = localDay(new Date()); $('time').value = defaultTime();
-    render(); toast('Cours enregistré'); sync(false);
+    render(); toast('Cours enregistré sur l’iPhone');
   };
 
   $('date').value = localDay(new Date()); $('time').value = defaultTime();
-  addEventListener('online', () => sync(false));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { $('date').value = localDay(new Date()); $('time').value = defaultTime(); sync(false); } });
-  setInterval(() => { if (!document.hidden && (state.queue.length || state.sent.length)) sync(false); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { $('date').value = localDay(new Date()); $('time').value = defaultTime(); } });
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+  // Démarrage : clé reçue à l'association (#k=…&m=…), sinon clé déjà enregistrée ; puis réponse du Mac (#r=…).
   if (linkSecret) {
-    try { await useSecret(linkSecret, linkServer); } catch { toast('QR code d’une ancienne version d’Ardoise : mettez-la à jour'); }
+    try {
+      state.keys = await linkKeys(linkSecret);
+      state.secret = linkSecret; if (linkMac && !state.mac) state.mac = linkMac; // l'adresse saisie, qui a marché, prime
+      state.months = {}; state.studentsStamp = 0; persist();
+      toast('iPhone associé au Mac');
+    } catch { toast('Association impossible : clé invalide'); }
   } else if (state.secret) {
     try { state.keys = await linkKeys(state.secret); } catch { state.secret = ''; persist(); }
   }
+  if (linkReply) {
+    if (!state.keys) toast('Réponse du Mac reçue hors de l’app : ouvrez Ardoise depuis son icône et associez-la');
+    else {
+      const reply = await unseal(linkReply, TO_PHONE);
+      if (!applyReply(reply)) toast('Réponse du Mac illisible : associez à nouveau (Réglages)');
+      else if (!linkSecret) toast(reply.added ? `Synchronisé : ${reply.added} cours ajouté${reply.added > 1 ? 's' : ''} sur le Mac` : 'Synchronisé avec le Mac');
+    }
+  }
   render();
-  sync(false);
 })();
 </script>
 </body>
